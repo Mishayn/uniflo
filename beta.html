@@ -1489,6 +1489,10 @@
         .b-side .b-actions .btn-square-reset:hover { background: color-mix(in srgb, var(--accent-orange) 20%, transparent); color: var(--accent-orange); }
         .b-group-side .btn-fetch-sched.server-online { color: var(--text-secondary); border-color: var(--b-line); box-shadow: none; background: var(--b-input2); position: relative; }
         .b-group-side .btn-fetch-sched.server-online::after { content: ''; position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: #22c55e; }
+        .btn-fetch-sched.server-waking { position: relative; color: #f59e0b; border-color: rgba(245,158,11,.5); }
+        .btn-fetch-sched.server-waking::after { content: ''; position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; animation: srvWake 1s ease-in-out infinite alternate; }
+        @keyframes srvWake { from { opacity: .25; } to { opacity: 1; } }
+        @media (prefers-reduced-motion: reduce) { .btn-fetch-sched.server-waking::after { animation: none; } }
         .b-group-side .btn-fetch-sched.server-online:hover { color: var(--text-primary); border-color: var(--accent-orange); background: var(--b-input2); box-shadow: none; }
         .b-side .b-seg button.active { background: color-mix(in srgb, var(--next-c, var(--accent-orange)) 22%, transparent); color: var(--next-c, var(--accent-orange)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--next-c, var(--accent-orange)) 45%, transparent); }
         body.lesson-live .b-side .b-seg button.active { --next-c: var(--live); }
@@ -2379,34 +2383,60 @@
         }
     }
 
-    async function checkServerConnection() {
-        const btnHeader = document.getElementById('btn-fetch-sched-header');
-        const btnMobile = document.getElementById('btn-fetch-sched-mobile');
-
-        try {
-            const response = await fetch(`${API_URL}/api/status`);
-            if (response.ok) {
-                [btnHeader, btnMobile].forEach(btn => {
-                    if (btn) {
-                        btn.classList.remove('server-offline');
-                        btn.classList.add('server-online');
-                    }
-                });
-            } else {
-                throw new Error();
-            }
-        } catch (error) {
-            [btnHeader, btnMobile].forEach(btn => {
-                if (btn) {
-                    btn.classList.remove('server-online');
-                    btn.classList.add('server-offline');
-                }
-            });
-        }
+    // ----- Сервер на Render засыпает без запросов; будим его сразу при открытии страницы -----
+    let serverAwake = false, wakePromise = null;
+    function setServerBtn(state) {
+        ['btn-fetch-sched-header', 'btn-fetch-sched-mobile'].forEach(id => {
+            const btn = document.getElementById(id);
+            if (!btn) return;
+            btn.classList.remove('server-online', 'server-offline', 'server-waking');
+            btn.classList.add('server-' + state);
+        });
     }
-    
+    function wakeServer() {
+        if (serverAwake) return Promise.resolve(true);
+        if (wakePromise) return wakePromise;
+        wakePromise = (async () => {
+            const until = Date.now() + 120000;
+            const slow = setTimeout(() => { if (!serverAwake) setServerBtn('waking'); }, 2500);
+            while (Date.now() < until) {
+                try {
+                    const c = new AbortController();
+                    const t = setTimeout(() => c.abort(), 65000);
+                    const r = await fetch(`${API_URL}/api/status`, { cache: 'no-store', signal: c.signal });
+                    clearTimeout(t);
+                    if (r.ok) { serverAwake = true; clearTimeout(slow); setServerBtn('online'); return true; }
+                } catch (e) {}
+                await new Promise(res => setTimeout(res, 4000));
+            }
+            clearTimeout(slow);
+            setServerBtn('offline');
+            return false;
+        })().finally(() => { wakePromise = null; });
+        return wakePromise;
+    }
+    async function checkServerConnection() {
+        if (wakePromise) return;
+        try {
+            const r = await fetch(`${API_URL}/api/status`, { cache: 'no-store' });
+            if (r.ok) { serverAwake = true; setServerBtn('online'); return; }
+        } catch (e) {}
+        serverAwake = false;
+        wakeServer();
+    }
+    function wakeText() {
+        const has = Array.isArray(schedule) && schedule.length;
+        const T = {
+            ru: ['⏳ Сервер просыпается, это до минуты…', ' Пока показано сохранённое расписание.'],
+            uk: ['⏳ Сервер прокидається, це до хвилини…', ' Поки показано збережений розклад.'],
+            sk: ['⏳ Server sa prebúdza, môže to trvať do minúty…', ' Zatiaľ vidíš uložený rozvrh.'],
+            en: ['⏳ The server is waking up, up to a minute…', ' Showing your saved schedule meanwhile.']
+        }[currentLang] || null;
+        const t = T || ['⏳ Server sa prebúdza, môže to trvať do minúty…', ' Zatiaľ vidíš uložený rozvrh.'];
+        return t[0] + (has ? t[1] : '');
+    }
+    wakeServer();
     setInterval(checkServerConnection, 30000);
-    window.addEventListener('DOMContentLoaded', checkServerConnection);
 
     const translations = {
         sk: {
@@ -4171,13 +4201,26 @@
         loaderBadge.style.display = "block";
 
         try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 60000);
-
-            const response = await fetch(`${API_URL}/api/schedule/${currentGroup}`, {
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
+            if (!serverAwake) {
+                loaderBadge.innerHTML = wakeText();
+                if (!(await wakeServer())) throw new Error('server asleep');
+                loaderBadge.innerHTML = t.sched_loading || "⏳ Načítavam rozvrh zo servera...";
+            }
+            let response = null;
+            for (let attempt = 0; attempt < 2 && !response; attempt++) {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 90000);
+                try {
+                    response = await fetch(`${API_URL}/api/schedule/${currentGroup}`, { signal: controller.signal });
+                } catch (e) {
+                    if (attempt === 1) throw e;
+                    serverAwake = false;
+                    loaderBadge.innerHTML = wakeText();
+                    await wakeServer();
+                } finally {
+                    clearTimeout(timeoutId);
+                }
+            }
 
             if (!response.ok) throw new Error("Ошибка сервера");
             
